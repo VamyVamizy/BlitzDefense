@@ -124,8 +124,9 @@ const PORT = process.env.PORT || 3000;
 // Admin IDs (comma-separated) can be set via ADMIN_IDS env var, e.g. "27,33,44"
 const ADMIN_IDS = process.env.ADMIN_IDS ? process.env.ADMIN_IDS.split(',').map(s => parseInt(s.trim())).filter(n => !isNaN(n)) : [27, 33, 44];
 const SESSION_SECRET = process.env.SESSION_SECRET || 'your_secret_key';
-const AUTH_URL = process.env.AUTH_URL || 'http://localhost:420/oauth';
-const THIS_URL = process.env.THIS_URL || `http://localhost:${PORT}`;
+const FORMBAR_API_URL = (process.env.FORMBAR_API_URL || process.env.AUTH_URL || 'http://localhost:420').replace(/\/+$/, '');
+const FORMBAR_CLIENT_URL = (process.env.FORMBAR_CLIENT_URL || 'https://formbeta.yorktechapps.com').replace(/\/+$/, '');
+const THIS_URL = (process.env.THIS_URL || `http://localhost:${PORT}`).replace(/\/+$/, '');
 const API_KEY = process.env.API_KEY || 'your_api_key';
 const gameSessions = new Map(); // sessionId -> gameData
 
@@ -285,53 +286,97 @@ app.get('/', isAuthenticated, (req, res) => {
 
 
 app.get('/login', (req, res) => {
-    if (req.query.token) {
-        let tokenData = jwt.decode(req.query.token);
-        console.log(tokenData);
-        req.session.token = tokenData;
-        req.session.user = tokenData.displayName;
-        req.session.hasPaid = false;
-        const seededRoles = tokenData.id === 44
-            ? ['owner', 'admin']
-            : (ADMIN_IDS.includes(tokenData.id) ? ['admin'] : ['player']);
+    const callbackUrl = new URL('/login/callback', THIS_URL);
+    const loginUrl = new URL('/oauth', FORMBAR_CLIENT_URL);
+    loginUrl.searchParams.set('redirectURL', callbackUrl.toString());
+    res.redirect(loginUrl.toString());
+});
 
-        // First try to insert new user
-        db.run('INSERT OR IGNORE INTO users (username, fbID, role) VALUES (?, ?, ?)', [tokenData.displayName, tokenData.id, seededRoles.join(',')], function (err) {
+app.get('/login/callback', async (req, res) => {
+    const formbarToken = typeof req.query.token === 'string' ? req.query.token : '';
+    if (!formbarToken) {
+        return res.status(400).send('Missing Formbar token');
+    }
+
+    try {
+        // Validate the token with Formbar instead of trusting locally decoded JWT claims.
+        const response = await fetch(`${FORMBAR_API_URL}/api/v1/user/me`, {
+            headers: { Authorization: `Bearer ${formbarToken}` },
+            signal: AbortSignal.timeout(10000)
+        });
+        const result = await response.json().catch(() => null);
+        const profile = result?.data;
+
+        if (!response.ok || !profile || typeof profile !== 'object') {
+            console.warn('Formbar token validation failed:', response.status);
+            return res.status(401).send('Formbar login could not be verified. Please try again.');
+        }
+
+        // Keep compatibility with existing game code which reads token.id/displayName,
+        // while using the API-validated profile as the source of identity.
+        const claims = jwt.decode(formbarToken) || {};
+        const userId = Number(profile.id ?? profile.userId ?? profile.fbID ?? claims.id);
+        const displayName = profile.displayName ?? profile.username ?? profile.name ?? claims.displayName;
+        if (!Number.isSafeInteger(userId) || userId < 1 || typeof displayName !== 'string' || !displayName.trim()) {
+            console.warn('Formbar profile is missing the required id/display name.');
+            return res.status(401).send('Formbar returned an incomplete user profile.');
+        }
+
+        const tokenData = { ...claims, ...profile, id: userId, displayName: displayName.trim() };
+        const seededRoles = userId === 44
+            ? ['owner', 'admin']
+            : (ADMIN_IDS.includes(userId) ? ['admin'] : ['player']);
+
+        db.run('INSERT OR IGNORE INTO users (username, fbID, role) VALUES (?, ?, ?)', [tokenData.displayName, userId, seededRoles.join(',')], (err) => {
             if (err) {
-                return console.log(err.message);
+                console.error('Error creating user:', err.message);
+                return res.status(500).send('Unable to create your game account.');
             }
 
-            db.get('SELECT role FROM users WHERE fbID = ?', [tokenData.id], (roleErr, row) => {
+            db.get('SELECT role FROM users WHERE fbID = ?', [userId], (roleErr, row) => {
                 if (roleErr) {
-                    console.log('Error reading role:', roleErr.message);
-                    req.session.userRoles = seededRoles;
-                    req.session.userRole = seededRoles.join(',');
-                    return req.session.save(() => res.redirect('/'));
+                    console.error('Error reading role:', roleErr.message);
+                    return res.status(500).send('Unable to load your game account.');
                 }
 
                 const mergedRoles = mergeRoles(row?.role || [], seededRoles);
-                const lockedRoles = tokenData.id === 44
+                const lockedRoles = userId === 44
                     ? mergeRoles(mergedRoles, ['owner'])
                     : mergedRoles.filter(role => role !== 'owner');
 
-                db.run('UPDATE users SET fbID = ?, role = ? WHERE fbID = ?', [tokenData.id, lockedRoles.join(','), tokenData.id], function (updateErr) {
+                db.run('UPDATE users SET role = ? WHERE fbID = ?', [lockedRoles.join(','), userId], (updateErr) => {
                     if (updateErr) {
-                        console.log('Error updating fbID/role:', updateErr.message);
-                    } else {
-                        console.log(`✅ User ${tokenData.displayName} (Formbar ID: ${tokenData.id}) saved/updated in database.`);
+                        console.error('Error updating roles:', updateErr.message);
+                        return res.status(500).send('Unable to update your game account.');
                     }
 
-                    req.session.userRoles = lockedRoles;
-                    req.session.userRole = lockedRoles.join(',');
-                    req.session.save(() => res.redirect('/'));
+                    req.session.regenerate((sessionErr) => {
+                        if (sessionErr) {
+                            console.error('Error renewing login session:', sessionErr);
+                            return res.status(500).send('Unable to start your game session.');
+                        }
+
+                        req.session.token = tokenData;
+                        req.session.formbarToken = formbarToken;
+                        req.session.user = tokenData.displayName;
+                        req.session.hasPaid = false;
+                        req.session.userRoles = lockedRoles;
+                        req.session.userRole = lockedRoles.join(',');
+                        req.session.save((saveErr) => {
+                            if (saveErr) {
+                                console.error('Error saving login session:', saveErr);
+                                return res.status(500).send('Unable to save your game session.');
+                            }
+                            res.redirect('/');
+                        });
+                    });
                 });
             });
         });
-
-    } else {
-        console.log('No token provided');
-        res.redirect(`${AUTH_URL}/oauth?redirectURL=${THIS_URL}`);
-    };
+    } catch (error) {
+        console.error('Error validating Formbar login:', error.message);
+        res.status(502).send('Could not reach Formbar to verify your login. Please try again.');
+    }
 });
 
 
@@ -924,14 +969,14 @@ function checkRateLimit(sessionId) {
 }
 
 //socket connection to auth server
-const socket = io(AUTH_URL, {
+const socket = io(FORMBAR_API_URL, {
     extraHeaders: {
         api: API_KEY
     }
 });
 
 console.log('Socket connection state:', socket.connected);
-console.log('Attempting to connect to:', AUTH_URL);
+console.log('Attempting to connect to:', FORMBAR_API_URL);
 
 
 socket.on('connect', () => {
